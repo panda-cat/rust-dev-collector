@@ -10,5 +10,5 @@ russh-keys = "0.45"
 anyhow = "1.0"
 async-trait = "0.1"
 regex = "1.10"
-calamine = "0.26"     # 纯 Rust 读取 Excel (.xlsx / .xls)
+calamine = "0.41.0"     # 纯 Rust 读取 Excel (.xlsx / .xls)
 chrono = "0.4"        # 生成带时间戳的备份文件名
