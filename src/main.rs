@@ -159,8 +159,8 @@ impl SwitchSession {
             ]),
             key: Cow::Borrowed(&[
                 key::ED25519,
-                key::RSA_SHA256,
-                key::RSA_SHA512,
+                key::RSA_SHA2_256,
+                key::RSA_SHA2_512,
                 key::SSH_RSA,
             ]),
             ..Preferred::default()
