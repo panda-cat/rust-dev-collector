@@ -207,7 +207,7 @@ impl SwitchSession {
         // 匹配设备提示符，或 User Name: / Username: / Password:
         // 1. 修正正则：补充 @ 和 \s，兼容 Palo Alto 和 FortiGate
         let prompt_regex = Regex::new(
-            r"(^[<\[a-zA-Z0-9._@()/\s-]+[#>\]]$|(?i)(user\s*name|username|password):\s*$)",
+            r"(^(?:<[a-zA-Z0-9._-]+>|\[[a-zA-Z0-9._/-]+\]|[a-zA-Z0-9._@()/\s-]+[#>])$|(?i)(user\s*name|username|password):\s*$)",
         )
         .unwrap();
 
@@ -267,7 +267,18 @@ impl SwitchSession {
                         // 只有当缓冲区不以换行符结尾（说明输出流已停下等待输入）时，才匹配最后一行提示符
                         if !buffer.ends_with('\n') {
                             if let Some(last_line) = buffer.lines().last() {
-                                if self.prompt_regex.is_match(last_line.trim()) {
+                                let trimmed = last_line.trim();
+                                // 👇 就是加在这里：排除 HTML 开标签和闭合标签
+                                let is_html_tag = trimmed.starts_with('<')
+                                    && trimmed.ends_with('>')
+                                    && (trimmed.starts_with("</")
+                                        || matches!(
+                                            trimmed,
+                                            "<html>" | "<body>" | "<div>" | "<table>"
+                                            | "<tbody>" | "<tr>" | "<td>" | "<head>" | "<style>"
+                                        ));
+
+                                if !is_html_tag && self.prompt_regex.is_match(trimmed) {
                                     return Ok(buffer);
                                 }
                             }
@@ -284,6 +295,7 @@ impl SwitchSession {
             .await
             .context("等待交换机回显超时")?
     }
+
 
 
     /// 发送指令并返回包含提示符在内的原始输出（专用于登录/提权交互）
@@ -313,7 +325,7 @@ async fn collect_single_device(dev: DeviceConfig, output_dir: String) -> Result<
 
     // 1. 收集全量配置并单独保存为 .cfg
     let cfg_cmd = dev.vendor.show_config_cmd();
-    let full_cfg = sw.execute(cfg_cmd, Duration::from_secs(30)).await?;
+    let full_cfg = sw.execute(cfg_cmd, Duration::from_secs(120)).await?;
     let cfg_path = format!("{}/{}_{}.cfg", output_dir, dev.name, dev.host);
     tokio::fs::write(&cfg_path, full_cfg).await?;
 
