@@ -1,0 +1,36 @@
+name: Build Windows EXE
+
+# 触发条件：每次推送代码到 main/master 分支，或手动在网页上点击触发
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    # 使用 GitHub 免费的 Windows 云端构建机
+    runs-on: windows-latest
+
+    steps:
+      # 1. 拉取仓库代码
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 2. 安装最新稳定版 Rust 工具链
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # 3. 缓存 Cargo 依赖（第二次编译速度提升 5 倍以上）
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      # 4. 编译 Windows Release 版本
+      - name: Build release binary
+        run: cargo build --release
+
+      # 5. 上传编译好的 .exe 作为构建产物供下载
+      - name: Upload Windows EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: switch_collector-windows-x64
+          path: target/release/switch_collector.exe
