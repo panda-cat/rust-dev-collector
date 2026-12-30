@@ -264,9 +264,12 @@ impl SwitchSession {
                 match msg {
                     ChannelMsg::Data { ref data } => {
                         buffer.push_str(&String::from_utf8_lossy(data));
-                        if let Some(last_line) = buffer.lines().last() {
-                            if self.prompt_regex.is_match(last_line.trim()) {
-                                return Ok(buffer);
+                        // 只有当缓冲区不以换行符结尾（说明输出流已停下等待输入）时，才匹配最后一行提示符
+                        if !buffer.ends_with('\n') {
+                            if let Some(last_line) = buffer.lines().last() {
+                                if self.prompt_regex.is_match(last_line.trim()) {
+                                    return Ok(buffer);
+                                }
                             }
                         }
                     }
@@ -281,6 +284,7 @@ impl SwitchSession {
             .await
             .context("等待交换机回显超时")?
     }
+
 
     /// 发送指令并返回包含提示符在内的原始输出（专用于登录/提权交互）
     async fn send_and_read(&mut self, input: &str, cmd_timeout: Duration) -> Result<String> {
