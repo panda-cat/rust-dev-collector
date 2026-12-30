@@ -1,0 +1,335 @@
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use calamine::{open_workbook, Data, Reader, Xlsx};
+use chrono::Local;
+use regex::Regex;
+use russh::client::{self, Msg};
+use russh::{Channel, ChannelMsg, Preferred};
+use russh_keys::key;
+use std::borrow::Cow;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+
+// ================= 1. 设备信息与厂商定义 =================
+
+#[derive(Debug, Clone, Copy)]
+pub enum Vendor {
+    Huawei,
+    H3C,
+    Cisco,
+    Icx,
+}
+
+impl Vendor {
+    pub fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "huawei" | "华为" => Ok(Vendor::Huawei),
+            "h3c" | "华三" => Ok(Vendor::H3C),
+            "cisco" | "思科" => Ok(Vendor::Cisco),
+            "icx" | "ruckus" | "brocade" => Ok(Vendor::Icx),
+            _ => anyhow::bail!("不支持的厂商类型: {}", s),
+        }
+    }
+
+    pub fn disable_paging_cmd(&self) -> &'static str {
+        match self {
+            Vendor::Huawei => "screen-length 0 temporary",
+            Vendor::H3C => "screen-length disable",
+            Vendor::Cisco => "terminal length 0",
+            Vendor::Icx => "skip-page-display",
+        }
+    }
+
+    pub fn show_config_cmd(&self) -> &'static str {
+        match self {
+            Vendor::Huawei | Vendor::H3C => "display current-configuration",
+            Vendor::Cisco | Vendor::Icx => "show running-config",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceConfig {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub vendor: Vendor,
+    pub username: String,
+    pub password: String,
+    pub enable_pwd: Option<String>,
+    pub extra_cmds: Vec<String>,
+}
+
+// ================= 2. 读取 Excel 设备清单 =================
+
+fn load_devices_from_excel<P: AsRef<Path>>(path: P) -> Result<Vec<DeviceConfig>> {
+    let mut workbook: Xlsx<_> = open_workbook(path).context("无法打开 devices.xlsx 文件")?;
+    let sheet_name = workbook
+        .sheet_names()
+        .first()
+        .context("Excel 文件中没有工作表")?
+        .clone();
+
+    let range = workbook
+        .worksheet_range(&sheet_name)
+        .context("读取工作表内容失败")?;
+
+    let mut devices = Vec::new();
+
+    // 跳过第一行表头
+    for (row_idx, row) in range.rows().enumerate().skip(1) {
+        let get_str = |col: usize| -> String {
+            row.get(col)
+                .map(|cell| match cell {
+                    Data::String(s) => s.trim().to_string(),
+                    Data::Int(i) => i.to_string(),
+                    Data::Float(f) => (*f as i64).to_string(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default()
+        };
+
+        let host = get_str(1);
+        if host.is_empty() {
+            continue; // 跳过空行
+        }
+
+        let name = {
+            let n = get_str(0);
+            if n.is_empty() { host.clone() } else { n }
+        };
+        let port: u16 = get_str(2).parse().unwrap_or(22);
+        let vendor_str = get_str(3);
+        let vendor = Vendor::from_str(&vendor_str)
+            .with_context(|| format!("第 {} 行 ({}) 厂商配置错误", row_idx + 1, host))?;
+        let username = get_str(4);
+        let password = get_str(5);
+        let enable_raw = get_str(6);
+        let enable_pwd = if enable_raw.is_empty() { None } else { Some(enable_raw) };
+
+        let extra_cmds: Vec<String> = get_str(7)
+            .split(';')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        devices.push(DeviceConfig {
+            name,
+            host,
+            port,
+            vendor,
+            username,
+            password,
+            enable_pwd,
+            extra_cmds,
+        });
+    }
+
+    Ok(devices)
+}
+
+// ================= 3. SSH 交互会话实现 =================
+
+struct ClientHandler;
+
+#[async_trait]
+impl client::Handler for ClientHandler {
+    type Error = russh::Error;
+    async fn check_server_key(&mut self, _: &key::PublicKey) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+pub struct SwitchSession {
+    channel: Channel<Msg>,
+    prompt_regex: Regex,
+}
+
+impl SwitchSession {
+    pub async fn connect(dev: &DeviceConfig) -> Result<Self> {
+        let preferred = Preferred {
+            kex: Cow::Borrowed(&[
+                russh::kex::CURVE25519,
+                russh::kex::DH_G14_SHA256,
+                russh::kex::DH_G14_SHA1,
+                russh::kex::DH_G1_SHA1,
+            ]),
+            key: Cow::Borrowed(&[
+                key::ED25519,
+                key::RSA_SHA256,
+                key::RSA_SHA512,
+                key::SSH_RSA,
+            ]),
+            ..Preferred::default()
+        };
+
+        let config = Arc::new(client::Config {
+            inactivity_timeout: Some(Duration::from_secs(30)),
+            preferred,
+            ..Default::default()
+        });
+
+        let mut session = client::connect(config, (dev.host.as_str(), dev.port), ClientHandler)
+            .await
+            .context("TCP/SSH 连接失败")?;
+
+        if !session
+            .authenticate_password(&dev.username, &dev.password)
+            .await?
+        {
+            anyhow::bail!("用户名或密码错误");
+        }
+
+        let channel = session.channel_open_session().await?;
+        channel.request_pty(false, "vt100", 200, 100, 0, 0, &[]).await?;
+        channel.request_shell(false).await?;
+
+        // 匹配提示符或密码提示（如 Password:）
+        let prompt_regex = Regex::new(r"(^[<\[a-zA-Z0-9._()/-]+[#>\]]$|(?i)password:\s*$)").unwrap();
+        let mut sw = Self {
+            channel,
+            prompt_regex,
+        };
+
+        // 读取登录初始提示符
+        let initial = sw.read_until_prompt(Duration::from_secs(10)).await?;
+        let last_line = initial.lines().last().unwrap_or("").trim();
+
+        // 若 Cisco / ICX 处于用户模式 (以 > 结尾且不以 < 开头)，自动提权
+        if last_line.ends_with('>') && !last_line.starts_with('<') {
+            if let Some(ref en_pwd) = dev.enable_pwd {
+                let res = sw.execute("enable", Duration::from_secs(5)).await?;
+                if res.to_lowercase().contains("password") {
+                    sw.execute(en_pwd, Duration::from_secs(5)).await?;
+                }
+            }
+        }
+
+        // 关闭分页
+        sw.execute(dev.vendor.disable_paging_cmd(), Duration::from_secs(5))
+            .await?;
+
+        Ok(sw)
+    }
+
+    async fn read_until_prompt(&mut self, wait_timeout: Duration) -> Result<String> {
+        let mut buffer = String::new();
+        let read_fut = async {
+            while let Some(msg) = self.channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { ref data } => {
+                        buffer.push_str(&String::from_utf8_lossy(data));
+                        if let Some(last_line) = buffer.lines().last() {
+                            if self.prompt_regex.is_match(last_line.trim()) {
+                                return Ok(buffer);
+                            }
+                        }
+                    }
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            anyhow::bail!("连接提前断开")
+        };
+
+        timeout(wait_timeout, read_fut)
+            .await
+            .context("等待交换机回显超时")?
+    }
+
+    pub async fn execute(&mut self, cmd: &str, cmd_timeout: Duration) -> Result<String> {
+        self.channel.data(format!("{}\n", cmd).as_bytes()).await?;
+        let raw = self.read_until_prompt(cmd_timeout).await?;
+
+        let lines: Vec<&str> = raw.lines().collect();
+        if lines.len() > 2 {
+            Ok(lines[1..lines.len() - 1].join("\n"))
+        } else {
+            Ok(raw)
+        }
+    }
+}
+
+// ================= 4. 单台设备采集任务 =================
+
+async fn collect_single_device(dev: DeviceConfig, output_dir: String) -> Result<()> {
+    let mut sw = SwitchSession::connect(&dev).await?;
+
+    // 1. 收集全量配置并单独保存为 .cfg
+    let cfg_cmd = dev.vendor.show_config_cmd();
+    let full_cfg = sw.execute(cfg_cmd, Duration::from_secs(30)).await?;
+    let cfg_path = format!("{}/{}_{}.cfg", output_dir, dev.name, dev.host);
+    tokio::fs::write(&cfg_path, full_cfg).await?;
+
+    // 2. 执行 Excel 中指定的额外巡检命令并汇总保存为 .txt
+    if !dev.extra_cmds.is_empty() {
+        let mut report = String::new();
+        for cmd in &dev.extra_cmds {
+            let out = sw
+                .execute(cmd, Duration::from_secs(15))
+                .await
+                .unwrap_or_else(|e| format!("执行失败: {}", e));
+            report.push_str(&format!("================ [{}] ================\n{}\n\n", cmd, out));
+        }
+        let txt_path = format!("{}/{}_{}_巡检.txt", output_dir, dev.name, dev.host);
+        tokio::fs::write(&txt_path, report).await?;
+    }
+
+    Ok(())
+}
+
+// ================= 5. 主程序入口（并发调度） =================
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let excel_path = "devices.xlsx";
+    println!("正在读取设备清单: {} ...", excel_path);
+
+    let devices = load_devices_from_excel(excel_path)?;
+    if devices.is_empty() {
+        println!("未在 Excel 中找到有效设备记录！");
+        return Ok(());
+    }
+
+    // 创建按当前时间命名的输出目录，例如：backup_20261229_213000
+    let timestamp = Local::now().format("%Y%m%d_%H%M%S");
+    let output_dir = format!("backup_{}", timestamp);
+    tokio::fs::create_dir_all(&output_dir).await?;
+
+    println!(
+        "共加载 {} 台设备，开始并发采集（最大并发数: 30），输出目录: {}\n",
+        devices.len(),
+        output_dir
+    );
+
+    // 限制最大并发数为 30，避免同时建立过多连接
+    let semaphore = Arc::new(Semaphore::new(30));
+    let mut handles = Vec::new();
+
+    for dev in devices {
+        let permit = semaphore.clone().acquire_owned().await?;
+        let out_dir = output_dir.clone();
+
+        handles.push(tokio::spawn(async move {
+            let _permit = permit; // 任务结束时自动释放并发名额
+            let label = format!("{} ({})", dev.name, dev.host);
+            match collect_single_device(dev, out_dir).await {
+                Ok(_) => println!("[成功] {}", label),
+                Err(e) => eprintln!("[失败] {} -> {:#}", label, e),
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    println!("\n全部采集任务执行完毕！按回车键退出...");
+    let mut pause = String::new();
+    let _ = std::io::stdin().read_line(&mut pause);
+
+    Ok(())
+}
