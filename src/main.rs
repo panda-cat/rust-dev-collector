@@ -187,8 +187,12 @@ impl SwitchSession {
         channel.request_pty(false, "vt100", 200, 100, 0, 0, &[]).await?;
         channel.request_shell(false).await?;
 
-        // 匹配提示符或密码提示（如 Password:）
-        let prompt_regex = Regex::new(r"(^[<\[a-zA-Z0-9._()/-]+[#>\]]$|(?i)password:\s*$)").unwrap();
+        // 匹配设备提示符，或 User Name: / Username: / Password:
+        let prompt_regex = Regex::new(
+            r"(^[<\[a-zA-Z0-9._()/-]+[#>\]]$|(?i)(user\s*name|username|password):\s*$)",
+        )
+        .unwrap();
+
         let mut sw = Self {
             channel,
             prompt_regex,
@@ -196,15 +200,34 @@ impl SwitchSession {
 
         // 读取登录初始提示符
         let initial = sw.read_until_prompt(Duration::from_secs(10)).await?;
-        let last_line = initial.lines().last().unwrap_or("").trim();
+        let mut last_line = initial.lines().last().unwrap_or("").trim().to_string();
 
-        // 若 Cisco / ICX 处于用户模式 (以 > 结尾且不以 < 开头)，自动提权
+        // 若处于用户模式 (以 > 结尾且不以 < 开头，如 Cisco / ICX)，启动动态提权状态机
         if last_line.ends_with('>') && !last_line.starts_with('<') {
-            if let Some(ref en_pwd) = dev.enable_pwd {
-                let res = sw.execute("enable", Duration::from_secs(5)).await?;
-                if res.to_lowercase().contains("password") {
-                    sw.execute(en_pwd, Duration::from_secs(5)).await?;
+            let target_en_pwd = dev
+                .enable_pwd
+                .as_deref()
+                .unwrap_or(dev.password.as_str());
+
+            let mut raw_res = sw.send_and_read("enable", Duration::from_secs(5)).await?;
+
+            for _ in 0..4 {
+                last_line = raw_res.lines().last().unwrap_or("").trim().to_string();
+                let lower = last_line.to_lowercase();
+
+                if lower.ends_with("user name:") || lower.ends_with("username:") {
+                    raw_res = sw.send_and_read(&dev.username, Duration::from_secs(5)).await?;
+                } else if lower.ends_with("password:") {
+                    raw_res = sw.send_and_read(target_en_pwd, Duration::from_secs(5)).await?;
+                } else if last_line.ends_with('#') {
+                    break;
+                } else {
+                    anyhow::bail!("Enable 提权失败或遇到未知提示: {}", last_line);
                 }
+            }
+
+            if !last_line.ends_with('#') {
+                anyhow::bail!("Enable 提权超时未进入特权模式，当前提示符: {}", last_line);
             }
         }
 
@@ -240,9 +263,15 @@ impl SwitchSession {
             .context("等待交换机回显超时")?
     }
 
+    /// 发送指令并返回包含提示符在内的原始输出（专用于登录/提权交互）
+    async fn send_and_read(&mut self, input: &str, cmd_timeout: Duration) -> Result<String> {
+        self.channel.data(format!("{}\n", input).as_bytes()).await?;
+        self.read_until_prompt(cmd_timeout).await
+    }
+
+    /// 执行普通巡检/配置命令，并剥离首行回显与尾行提示符
     pub async fn execute(&mut self, cmd: &str, cmd_timeout: Duration) -> Result<String> {
-        self.channel.data(format!("{}\n", cmd).as_bytes()).await?;
-        let raw = self.read_until_prompt(cmd_timeout).await?;
+        let raw = self.send_and_read(cmd, cmd_timeout).await?;
 
         let lines: Vec<&str> = raw.lines().collect();
         if lines.len() > 2 {
@@ -252,6 +281,7 @@ impl SwitchSession {
         }
     }
 }
+
 
 // ================= 4. 单台设备采集任务 =================
 
