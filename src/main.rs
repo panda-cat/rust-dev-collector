@@ -379,7 +379,7 @@ impl SwitchSession {
                         if !buffer.ends_with('\n') {
                             if let Some(last_line) = buffer.lines().last() {
                                 let trimmed = last_line.trim();
-                                // 👇 就是加在这里：排除 HTML 开标签和闭合标签
+                               
                                 let is_html_tag = trimmed.starts_with('<')
                                     && trimmed.ends_with('>')
                                     && (trimmed.starts_with("</")
