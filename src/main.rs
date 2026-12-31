@@ -7,7 +7,8 @@ use russh::client::{self, Msg};
 use russh::{Channel, ChannelMsg, Preferred};
 use russh_keys::key;
 use std::borrow::Cow;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -82,8 +83,83 @@ pub struct DeviceConfig {
 
 // ================= 2. 读取 Excel 设备清单 =================
 
+#[derive(Debug)]
+struct DeviceColumns {
+    name: Option<usize>,
+    host: usize,
+    port: Option<usize>,
+    vendor: usize,
+    username: usize,
+    password: usize,
+    enable_pwd: Option<usize>,
+    extra_cmds: Option<usize>,
+}
+
+impl DeviceColumns {
+    fn from_headers(headers: &[String]) -> Result<Self> {
+        let normalized: Vec<String> = headers
+            .iter()
+            .map(|header| normalize_header(header))
+            .collect();
+        let find = |aliases: &[&str]| {
+            normalized
+                .iter()
+                .position(|header| aliases.iter().any(|alias| header == alias))
+        };
+        let required = |aliases: &[&str], label: &str| {
+            find(aliases).with_context(|| format!("Excel 表头缺少必需列: {}", label))
+        };
+
+        Ok(Self {
+            name: find(&["name", "devicename", "设备名称", "名称"]),
+            host: required(
+                &[
+                    "host",
+                    "ip",
+                    "ip地址",
+                    "ipaddress",
+                    "address",
+                    "设备ip",
+                    "设备ip地址",
+                    "deviceip",
+                    "deviceipaddress",
+                    "管理ip",
+                    "管理ip地址",
+                    "管理地址",
+                    "地址",
+                ],
+                "设备地址/IP",
+            )?,
+            port: find(&["port", "sshport", "端口", "ssh端口"]),
+            vendor: required(&["vendor", "brand", "厂商", "品牌"], "厂商")?,
+            username: required(&["username", "user", "用户名", "登录用户名"], "用户名")?,
+            password: required(&["password", "passwd", "密码", "登录密码"], "密码")?,
+            enable_pwd: find(&["enablepwd", "enablepassword", "特权密码", "enable密码"]),
+            extra_cmds: find(&[
+                "extracmd",
+                "extracmds",
+                "command",
+                "commands",
+                "额外命令",
+                "巡检命令",
+            ]),
+        })
+    }
+}
+
+fn normalize_header(header: &str) -> String {
+    header
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .collect()
+}
+
 fn load_devices_from_excel<P: AsRef<Path>>(path: P) -> Result<Vec<DeviceConfig>> {
-    let mut workbook: Xlsx<_> = open_workbook(path).context("无法打开 devices.xlsx 文件")?;
+    let path = path.as_ref();
+    let mut workbook: Xlsx<_> = open_workbook(path)
+        .with_context(|| format!("无法打开 Excel 文件: {}", path.display()))?;
     let sheet_name = workbook
         .sheet_names()
         .first()
@@ -95,39 +171,50 @@ fn load_devices_from_excel<P: AsRef<Path>>(path: P) -> Result<Vec<DeviceConfig>>
         .context("读取工作表内容失败")?;
 
     let mut devices = Vec::new();
+    let headers: Vec<String> = range
+        .rows()
+        .next()
+        .context("Excel 工作表为空，缺少表头")?
+        .iter()
+        .map(|cell| match cell {
+            Data::String(value) => value.trim().to_string(),
+            _ => String::new(),
+        })
+        .collect();
+    let columns = DeviceColumns::from_headers(&headers)?;
 
-    // 跳过第一行表头
+    let get_str = |row: &[Data], col: Option<usize>| -> String {
+        col.and_then(|index| row.get(index))
+            .map(|cell| match cell {
+                Data::String(s) => s.trim().to_string(),
+                Data::Int(i) => i.to_string(),
+                Data::Float(f) => (*f as i64).to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default()
+    };
+
+    // 读取表头之后的数据行，并根据表头名称定位各字段。
     for (row_idx, row) in range.rows().enumerate().skip(1) {
-        let get_str = |col: usize| -> String {
-            row.get(col)
-                .map(|cell| match cell {
-                    Data::String(s) => s.trim().to_string(),
-                    Data::Int(i) => i.to_string(),
-                    Data::Float(f) => (*f as i64).to_string(),
-                    _ => String::new(),
-                })
-                .unwrap_or_default()
-        };
-
-        let host = get_str(1);
+        let host = get_str(row, Some(columns.host));
         if host.is_empty() {
             continue; // 跳过空行
         }
 
         let name = {
-            let n = get_str(0);
+            let n = get_str(row, columns.name);
             if n.is_empty() { host.clone() } else { n }
         };
-        let port: u16 = get_str(2).parse().unwrap_or(22);
-        let vendor_str = get_str(3);
+        let port: u16 = get_str(row, columns.port).parse().unwrap_or(22);
+        let vendor_str = get_str(row, Some(columns.vendor));
         let vendor = Vendor::from_str(&vendor_str)
             .with_context(|| format!("第 {} 行 ({}) 厂商配置错误", row_idx + 1, host))?;
-        let username = get_str(4);
-        let password = get_str(5);
-        let enable_raw = get_str(6);
+        let username = get_str(row, Some(columns.username));
+        let password = get_str(row, Some(columns.password));
+        let enable_raw = get_str(row, columns.enable_pwd);
         let enable_pwd = if enable_raw.is_empty() { None } else { Some(enable_raw) };
 
-        let extra_cmds: Vec<String> = get_str(7)
+        let extra_cmds: Vec<String> = get_str(row, columns.extra_cmds)
             .split(';')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -146,6 +233,30 @@ fn load_devices_from_excel<P: AsRef<Path>>(path: P) -> Result<Vec<DeviceConfig>>
     }
 
     Ok(devices)
+}
+
+fn input_path_from_args<I>(args: I) -> Result<PathBuf>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = args.into_iter();
+    let mut input = None;
+
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-i") | Some("--input") => {
+                if input.is_some() {
+                    anyhow::bail!("输入文件参数只能指定一次");
+                }
+                input = Some(PathBuf::from(
+                    args.next().context("缺少 -i 参数对应的 Excel 文件路径")?,
+                ));
+            }
+            _ => anyhow::bail!("未知命令行参数: {:?}。用法: switch_collector [-i <Excel 文件>]", arg),
+        }
+    }
+
+    Ok(input.unwrap_or_else(|| PathBuf::from("devices.xlsx")))
 }
 
 // ================= 3. SSH 交互会话实现 =================
@@ -350,10 +461,10 @@ async fn collect_single_device(dev: DeviceConfig, output_dir: String) -> Result<
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let excel_path = "devices.xlsx";
-    println!("正在读取设备清单: {} ...", excel_path);
+    let excel_path = input_path_from_args(std::env::args_os().skip(1))?;
+    println!("正在读取设备清单: {} ...", excel_path.display());
 
-    let devices = load_devices_from_excel(excel_path)?;
+    let devices = load_devices_from_excel(&excel_path)?;
     if devices.is_empty() {
         println!("未在 Excel 中找到有效设备记录！");
         return Ok(());
@@ -397,4 +508,51 @@ async fn main() -> Result<()> {
     let _ = std::io::stdin().read_line(&mut pause);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_reordered_headers_to_device_fields() {
+        let headers = vec![
+            "用户名".to_string(),
+            "巡检命令".to_string(),
+            "IP 地址".to_string(),
+            "设备名称".to_string(),
+            "密码".to_string(),
+            "厂商".to_string(),
+            "端口".to_string(),
+        ];
+
+        let columns = DeviceColumns::from_headers(&headers).unwrap();
+
+        assert_eq!(columns.username, 0);
+        assert_eq!(columns.extra_cmds, Some(1));
+        assert_eq!(columns.host, 2);
+        assert_eq!(columns.name, Some(3));
+        assert_eq!(columns.password, 4);
+        assert_eq!(columns.vendor, 5);
+        assert_eq!(columns.port, Some(6));
+    }
+
+    #[test]
+    fn reports_missing_required_headers() {
+        let error = DeviceColumns::from_headers(&["设备名称".to_string()]).unwrap_err();
+        assert!(error.to_string().contains("设备地址/IP"));
+    }
+
+    #[test]
+    fn parses_input_argument_and_keeps_default() {
+        let provided = input_path_from_args(vec![
+            OsString::from("-i"),
+            OsString::from("inventory.xlsx"),
+        ])
+        .unwrap();
+        assert_eq!(provided, PathBuf::from("inventory.xlsx"));
+
+        let default = input_path_from_args(Vec::<OsString>::new()).unwrap();
+        assert_eq!(default, PathBuf::from("devices.xlsx"));
+    }
 }
